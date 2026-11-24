@@ -1,0 +1,254 @@
+#!/bin/bash
+# firewalla-setup.sh
+# Docker + Tailscale + inbound sshd + outbound ProxyCommand (+ optional Zeek transport to RITA)
+# for a Firewalla Gold/Purple.
+#
+# Run as the pi user, NOT with sudo (update_crontab.sh must run as pi):
+#   bash firewalla-setup.sh <ts-hostname> [--rita <rita-fqdn-or-100.x-ip>] [--logdir /log/blog/]
+#
+# Example:
+#   bash firewalla-setup.sh mht-grimes-firewalla --rita eick-rita.example.ts.net
+#
+# Safe to re-run: each stage checks current state before changing anything.
+# Manual steps that are NOT covered: app pairing, MSP enrollment/rename, SPS rule set,
+# and creating the dataimport account on the RITA box.
+
+NAME=""
+RITA=""
+LOGDIR="/log/blog/"
+TS_DIR="/home/pi/docker/tailscale"
+USER_CRON="/home/pi/.firewalla/config/user_crontab"
+SSHD_DROPIN_DIR="/home/pi/.router/config/sshd_config.d"
+SSHD_DROPIN="$SSHD_DROPIN_DIR/99-tailscale-listen.conf"
+RELOAD_SSHD="/home/pi/firerouter/plugins/sshd/reload_sshd.sh"
+WARNINGS=0
+CRON_CHANGED=0
+
+info() { echo "==== $*"; }
+ok()   { echo "OK: $*"; }
+warn() { echo "WARN: $*" >&2; WARNINGS=$((WARNINGS + 1)); }
+die()  { echo "FAIL: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: bash firewalla-setup.sh <ts-hostname> [--rita <host>] [--logdir <dir>]
+
+  <ts-hostname>   Tailscale/MSP device name, e.g. clientname-firewalla
+  --rita <host>   RITA FQDN (ends in .ts.net) or 100.x IP. Enables the Zeek transport stage.
+  --logdir <dir>  Local Zeek log directory (default /log/blog/)
+EOF
+  exit 1
+}
+
+add_cron_line() {
+  # Adds an exact line to user_crontab only if it is not already there.
+  touch "$USER_CRON"
+  if [ -s "$USER_CRON" ] && [ -n "$(tail -c1 "$USER_CRON")" ]; then
+    echo >> "$USER_CRON"
+  fi
+  if grep -qxF -- "$1" "$USER_CRON"; then
+    ok "user_crontab already has: $1"
+    return 1
+  fi
+  echo "$1" >> "$USER_CRON"
+  ok "added to user_crontab: $1"
+  return 0
+}
+
+# ---------------------------------------------------------------- args and preflight
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rita)    [ -n "$2" ] || usage; RITA="$2"; shift 2 ;;
+    --logdir)  [ -n "$2" ] || usage; LOGDIR="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    -*)        die "Unknown option: $1" ;;
+    *)         NAME="$1"; shift ;;
+  esac
+done
+
+[ -n "$NAME" ] || usage
+[ "$(id -u)" -ne 0 ] || die "Run as pi, not root or sudo."
+[[ "$NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "Hostname must be lowercase letters, digits and hyphens: $NAME"
+case "$NAME" in *-firewalla) ;; *) warn "Hostname does not end in -firewalla. It must match the MSP device name exactly." ;; esac
+
+# ---------------------------------------------------------------- docker
+info "Docker"
+sudo systemctl start docker || die "Could not start docker."
+sudo systemctl enable docker >/dev/null 2>&1
+sudo docker info >/dev/null 2>&1 || die "Docker is not responding."
+ok "docker running"
+add_cron_line "@reboot sleep 30 && systemctl start docker" && CRON_CHANGED=1
+
+# ---------------------------------------------------------------- tailscale container
+info "Tailscale container"
+sudo docker compose version >/dev/null 2>&1 || die "docker compose v2 plugin not found (do not use docker-compose v1)."
+
+sudo mkdir -p "$TS_DIR"
+# Not recursive on purpose: leaves ./state alone.
+sudo chown pi:pi /home/pi/docker "$TS_DIR"
+
+COMPOSE="$TS_DIR/docker-compose.yml"
+if [ -f "$COMPOSE" ]; then
+  if grep -q "TS_HOSTNAME=$NAME\$" "$COMPOSE"; then
+    ok "compose file exists with TS_HOSTNAME=$NAME (left unchanged)"
+  else
+    warn "compose file exists but TS_HOSTNAME is not $NAME. Left unchanged - check $COMPOSE"
+  fi
+else
+  cat > "$COMPOSE" <<EOF
+version: "3"
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: tailscale
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./state:/var/lib/tailscale
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_HOSTNAME=$NAME
+      - TS_USERSPACE=false
+    restart: unless-stopped
+EOF
+  ok "wrote $COMPOSE"
+fi
+
+sudo docker image inspect tailscale/tailscale:latest >/dev/null 2>&1 || sudo docker pull tailscale/tailscale:latest >/dev/null || die "Could not pull the tailscale image."
+( cd "$TS_DIR" && sudo docker compose up -d ) || die "docker compose up failed."
+
+sleep 8
+if [ "$(sudo docker inspect -f '{{.State.Restarting}}' tailscale 2>/dev/null)" = "true" ]; then
+  sudo docker logs --tail 15 tailscale 2>&1
+  die "tailscale container is restart-looping. The usual cause is saved flags that do not match the compose file (see log above)."
+fi
+ok "container is up"
+
+TS_IP=$(sudo docker exec tailscale tailscale ip -4 2>/dev/null | head -n1)
+if [ -z "$TS_IP" ]; then
+  info "Tailscale login required - open the URL below on another device and approve it"
+  sudo timeout 600 docker exec tailscale tailscale up --accept-dns=false --hostname="$NAME" || die "tailscale up failed or timed out."
+  TS_IP=$(sudo docker exec tailscale tailscale ip -4 2>/dev/null | head -n1)
+fi
+[ -n "$TS_IP" ] || die "No Tailscale IP after login."
+ok "Tailscale IP: $TS_IP"
+ip -4 addr show tailscale0 2>/dev/null | grep -q "$TS_IP" || warn "tailscale0 does not show $TS_IP on the host (userspace mode?)."
+
+# ---------------------------------------------------------------- inbound sshd
+info "sshd (inbound over Tailscale)"
+sudo mkdir -p "$SSHD_DROPIN_DIR"
+echo "ListenAddress $TS_IP" | sudo tee "$SSHD_DROPIN" >/dev/null
+sudo bash "$RELOAD_SSHD" >/dev/null 2>&1
+
+if ! grep -q "ListenAddress $TS_IP" /etc/ssh/sshd_config; then
+  warn "Drop-in line did not appear in /etc/ssh/sshd_config after reload_sshd.sh."
+fi
+sudo sshd -t || die "sshd config test failed. sshd was NOT restarted."
+sudo systemctl restart ssh
+sleep 2
+if ! sudo systemctl is-active --quiet ssh; then
+  warn "sshd did not start with the drop-in. Rolling back."
+  sudo rm -f "$SSHD_DROPIN"
+  sudo bash "$RELOAD_SSHD" >/dev/null 2>&1
+  sudo systemctl restart ssh
+  die "sshd failed with the drop-in; rolled back. Investigate before retrying."
+fi
+if sudo ss -tln | grep -q "${TS_IP}:22[[:space:]]"; then
+  ok "sshd is listening on ${TS_IP}:22"
+else
+  warn "sshd is NOT listening on ${TS_IP}:22. Run: sudo journalctl -u ssh -n 20"
+fi
+add_cron_line "@reboot sleep 120 && sudo /bin/bash $RELOAD_SSHD && sudo systemctl restart ssh" && CRON_CHANGED=1
+
+# ---------------------------------------------------------------- outbound ssh through the container
+info "Outbound SSH through the Tailscale container"
+sudo docker exec tailscale tailscale nc --help 2>&1 | grep -qi usage || warn "tailscale nc not available in the container."
+mkdir -p /home/pi/.ssh
+chmod 700 /home/pi/.ssh
+SSHCFG="/home/pi/.ssh/config"
+if grep -q "tailscale nc" "$SSHCFG" 2>/dev/null; then
+  ok "ProxyCommand block already in $SSHCFG"
+else
+  [ -s "$SSHCFG" ] && echo >> "$SSHCFG"
+  cat >> "$SSHCFG" <<'EOF'
+Host 100.*.*.* *.ts.net
+    ProxyCommand sudo docker exec tailscale tailscale nc %h %p
+    StrictHostKeyChecking no
+EOF
+  chmod 600 "$SSHCFG"
+  ok "added ProxyCommand block to $SSHCFG"
+fi
+
+# ---------------------------------------------------------------- optional: zeek transport to RITA
+if [ -n "$RITA" ]; then
+  info "Zeek transport to $RITA"
+  case "$RITA" in
+    *.ts.net|100.*) ;;
+    *) warn "RITA host is not a .ts.net name or 100.x IP, so the ProxyCommand will not apply to it." ;;
+  esac
+
+  KEY="/home/pi/.ssh/id_ed25519_dataimport"
+  DEST="dataimport@$RITA"
+  [ -f "$KEY" ] || ssh-keygen -t ed25519 -f "$KEY" -N '' -q || die "ssh-keygen failed."
+  for f in id_rsa_dataimport id_rsa_dataimport.pub; do
+    if [ -f "/home/pi/.ssh/$f" ] && [ ! -L "/home/pi/.ssh/$f" ]; then
+      mv "/home/pi/.ssh/$f" "/home/pi/.ssh/$f.old"
+      warn "Moved old /home/pi/.ssh/$f to $f.old"
+    fi
+  done
+  ln -sf "$KEY" /home/pi/.ssh/id_rsa_dataimport
+  ln -sf "$KEY.pub" /home/pi/.ssh/id_rsa_dataimport.pub
+
+  SSHTEST="ssh -i $KEY -o BatchMode=yes -o PasswordAuthentication=no -o ConnectTimeout=20 $DEST true"
+  if $SSHTEST 2>/dev/null; then
+    ok "keyless login to $DEST works"
+  else
+    info "Installing the key on RITA - enter the dataimport password when prompted"
+    ssh-copy-id -i "$KEY.pub" "$DEST" || die "ssh-copy-id failed. Does the dataimport account exist on RITA?"
+    $SSHTEST 2>/dev/null || die "Key installed but keyless login still fails. On RITA, /home/dataimport and .ssh must be owned by dataimport:dataimport (700 on .ssh, 600 on authorized_keys)."
+    ok "keyless login to $DEST works"
+  fi
+
+  TRANSPORT="/usr/local/bin/zeek_log_transport.sh"
+  if [ ! -s "$TRANSPORT" ]; then
+    if [ -s /home/pi/zeek-log-transport/zeek_log_transport.sh ]; then
+      sudo cp /home/pi/zeek-log-transport/zeek_log_transport.sh "$TRANSPORT" || die "Could not copy transport script."
+    else
+      sudo curl -fsSL https://raw.githubusercontent.com/activecm/zeek-log-transport/master/zeek_log_transport.sh -o "$TRANSPORT" || die "Could not download the transport script."
+    fi
+    sudo chmod 755 "$TRANSPORT"
+    ok "installed $TRANSPORT"
+  else
+    ok "$TRANSPORT already installed"
+  fi
+
+  [ -d "$LOGDIR" ] || warn "Log directory $LOGDIR does not exist on this unit."
+  "$TRANSPORT" --dest "$DEST" --localdir "$LOGDIR"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then ok "test transfer finished without error"; else warn "test transfer exited with code $rc"; fi
+
+  add_cron_line "50 * * * * $TRANSPORT --dest $DEST --localdir $LOGDIR" && CRON_CHANGED=1
+fi
+
+# ---------------------------------------------------------------- apply crontab
+if [ "$CRON_CHANGED" -eq 1 ]; then
+  info "Applying user_crontab"
+  /home/pi/firewalla/scripts/update_crontab.sh >/dev/null 2>&1 || warn "update_crontab.sh returned an error."
+fi
+echo
+echo "Active crontab entries added by this script:"
+crontab -l 2>/dev/null | grep -E 'systemctl start docker|reload_sshd|zeek_log_transport' || echo "(none found)"
+
+# ---------------------------------------------------------------- summary
+info "Summary"
+echo "Device name:   $NAME"
+echo "Tailscale IP:  $TS_IP"
+echo "Test from your workstation:  ssh pi@$TS_IP"
+if [ "$WARNINGS" -gt 0 ]; then
+  echo "Finished with $WARNINGS warning(s). Read the WARN lines above."
+else
+  echo "Finished with no warnings."
+fi
