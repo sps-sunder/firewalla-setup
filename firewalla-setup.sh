@@ -17,6 +17,7 @@ NAME=""
 RITA=""
 LOGDIR="/log/blog/"
 TS_DIR="/home/pi/docker/tailscale"
+COMPOSE_VERSION="2.27.1"   # same v2 release the working units run
 USER_CRON="/home/pi/.firewalla/config/user_crontab"
 SSHD_DROPIN_DIR="/home/pi/.router/config/sshd_config.d"
 SSHD_DROPIN="$SSHD_DROPIN_DIR/99-tailscale-listen.conf"
@@ -81,7 +82,30 @@ add_cron_line "@reboot sleep 30 && systemctl start docker" && CRON_CHANGED=1
 
 # ---------------------------------------------------------------- tailscale container
 info "Tailscale container"
-sudo docker compose version >/dev/null 2>&1 || die "docker compose v2 plugin not found (do not use docker-compose v1)."
+if ! sudo docker compose version >/dev/null 2>&1; then
+  # Some images (e.g. Gold Plus) ship without the v2 plugin. Never fall back to
+  # docker-compose v1 (1.29.2 hits the ContainerConfig bug). Install the v2 binary
+  # under /home/pi (persists) and link it where the docker CLI looks for plugins.
+  case "$(uname -m)" in
+    x86_64)        COMPOSE_ARCH="x86_64" ;;
+    aarch64|arm64) COMPOSE_ARCH="aarch64" ;;
+    *)             die "docker compose v2 plugin not found and no download for arch $(uname -m)." ;;
+  esac
+  COMPOSE_BIN="/home/pi/docker/bin/docker-compose"
+  COMPOSE_PLUGIN="/usr/local/lib/docker/cli-plugins/docker-compose"
+  if [ ! -x "$COMPOSE_BIN" ]; then
+    warn "docker compose v2 plugin not found - installing v$COMPOSE_VERSION to $COMPOSE_BIN"
+    sudo mkdir -p "$(dirname "$COMPOSE_BIN")"
+    sudo chown pi:pi /home/pi/docker "$(dirname "$COMPOSE_BIN")"
+    curl -fsSL "https://github.com/docker/compose/releases/download/v$COMPOSE_VERSION/docker-compose-linux-$COMPOSE_ARCH" -o "$COMPOSE_BIN.tmp" \
+      || { rm -f "$COMPOSE_BIN.tmp"; die "Could not download docker compose v$COMPOSE_VERSION."; }
+    chmod +x "$COMPOSE_BIN.tmp" && mv "$COMPOSE_BIN.tmp" "$COMPOSE_BIN"
+  fi
+  sudo mkdir -p "$(dirname "$COMPOSE_PLUGIN")"
+  sudo ln -sf "$COMPOSE_BIN" "$COMPOSE_PLUGIN"
+  sudo docker compose version >/dev/null 2>&1 || die "docker compose v2 still not working after install ($COMPOSE_BIN)."
+fi
+ok "$(sudo docker compose version 2>/dev/null | head -n1)"
 
 sudo mkdir -p "$TS_DIR"
 # Not recursive on purpose: leaves ./state alone.
