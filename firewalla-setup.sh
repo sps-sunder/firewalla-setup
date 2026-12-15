@@ -211,7 +211,8 @@ if [ -n "$RITA" ]; then
   info "Zeek transport to $RITA"
   case "$RITA" in
     *.ts.net|100.*) ;;
-    *) warn "RITA host is not a .ts.net name or 100.x IP, so the ProxyCommand will not apply to it." ;;
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) info "RITA host is a LAN address: logs go over the local network, not Tailscale." ;;
+    *) warn "RITA host is not a .ts.net name, 100.x IP or LAN IP, so the ProxyCommand will not apply to it." ;;
   esac
 
   KEY="/home/pi/.ssh/id_ed25519_dataimport"
@@ -236,17 +237,30 @@ if [ -n "$RITA" ]; then
     ok "keyless login to $DEST works"
   fi
 
-  TRANSPORT="/usr/local/bin/zeek_log_transport.sh"
+  # Firewalla rebuilds /usr/local/bin on reboot, so a copy there disappears and the
+  # cron job fails silently. /home/pi survives reboots and upgrades.
+  TRANSPORT_DIR="/home/pi/zeek-log-transport"
+  TRANSPORT="$TRANSPORT_DIR/zeek_log_transport.sh"
+  OLD_TRANSPORT="/usr/local/bin/zeek_log_transport.sh"
+  mkdir -p "$TRANSPORT_DIR" || die "Could not create $TRANSPORT_DIR."
   if [ ! -s "$TRANSPORT" ]; then
-    if [ -s /home/pi/zeek-log-transport/zeek_log_transport.sh ]; then
-      sudo cp /home/pi/zeek-log-transport/zeek_log_transport.sh "$TRANSPORT" || die "Could not copy transport script."
+    if [ -s "$OLD_TRANSPORT" ]; then
+      cp "$OLD_TRANSPORT" "$TRANSPORT" || die "Could not copy transport script."
     else
-      sudo curl -fsSL https://raw.githubusercontent.com/activecm/zeek-log-transport/master/zeek_log_transport.sh -o "$TRANSPORT" || die "Could not download the transport script."
+      curl -fsSL https://raw.githubusercontent.com/activecm/zeek-log-transport/master/zeek_log_transport.sh -o "$TRANSPORT" || die "Could not download the transport script."
     fi
-    sudo chmod 755 "$TRANSPORT"
     ok "installed $TRANSPORT"
   else
     ok "$TRANSPORT already installed"
+  fi
+  chmod 755 "$TRANSPORT"
+
+  # Earlier versions of this script pointed cron at /usr/local/bin. Drop those lines.
+  if [ -f "$USER_CRON" ] && grep -qF "$OLD_TRANSPORT" "$USER_CRON"; then
+    cp "$USER_CRON" "$USER_CRON.bak-transport"
+    grep -vF "$OLD_TRANSPORT" "$USER_CRON.bak-transport" > "$USER_CRON"
+    CRON_CHANGED=1
+    warn "Removed old $OLD_TRANSPORT line(s) from user_crontab (backup: $USER_CRON.bak-transport)"
   fi
 
   [ -d "$LOGDIR" ] || warn "Log directory $LOGDIR does not exist on this unit."
