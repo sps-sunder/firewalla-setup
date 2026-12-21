@@ -193,13 +193,18 @@ sudo docker exec tailscale tailscale nc --help 2>&1 | grep -qi usage || warn "ta
 mkdir -p /home/pi/.ssh
 chmod 700 /home/pi/.ssh
 SSHCFG="/home/pi/.ssh/config"
-if grep -q "tailscale nc" "$SSHCFG" 2>/dev/null; then
+# docker exec needs -i: without it stdin is not attached, tailscale nc exits at once, and ssh
+# fails with "kex_exchange_identification: Connection closed by remote host".
+if grep -q "docker exec tailscale tailscale nc" "$SSHCFG" 2>/dev/null; then
+  sed -i 's/docker exec tailscale tailscale nc/docker exec -i tailscale tailscale nc/' "$SSHCFG" || die "could not update $SSHCFG"
+  ok "added the missing -i to the ProxyCommand in $SSHCFG"
+elif grep -q "tailscale nc" "$SSHCFG" 2>/dev/null; then
   ok "ProxyCommand block already in $SSHCFG"
 else
   [ -s "$SSHCFG" ] && echo >> "$SSHCFG"
   cat >> "$SSHCFG" <<'EOF'
 Host 100.*.*.* *.ts.net
-    ProxyCommand sudo docker exec tailscale tailscale nc %h %p
+    ProxyCommand sudo docker exec -i tailscale tailscale nc %h %p
     StrictHostKeyChecking no
 EOF
   chmod 600 "$SSHCFG"
