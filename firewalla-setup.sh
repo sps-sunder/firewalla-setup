@@ -4,10 +4,11 @@
 # for a Firewalla Gold/Purple.
 #
 # Run as the pi user, NOT with sudo (update_crontab.sh must run as pi):
-#   bash firewalla-setup.sh <ts-hostname> [--rita <rita-fqdn-or-100.x-ip>] [--logdir /log/blog/]
+#   bash firewalla-setup.sh <ts-hostname> [--rita <rita-fqdn-or-100.x-ip>] [--sensor <name>] [--logdir /log/blog/]
 #
 # Example:
-#   bash firewalla-setup.sh mht-grimes-firewalla --rita eick-rita.example.ts.net
+#   bash firewalla-setup.sh eick-firewalla --rita eick-rita.example.ts.net
+#   bash firewalla-setup.sh mht-grimes-gold --rita mhthrift-rita.example.ts.net --sensor mht-grimes-gold
 #
 # Safe to re-run: each stage checks current state before changing anything.
 # Manual steps that are NOT covered: app pairing, MSP enrollment/rename, SPS rule set,
@@ -15,6 +16,7 @@
 
 NAME=""
 RITA=""
+SENSOR=""
 LOGDIR="/log/blog/"
 TS_DIR="/home/pi/docker/tailscale"
 COMPOSE_VERSION="2.27.1"   # same v2 release the working units run
@@ -32,10 +34,14 @@ die()  { echo "FAIL: $*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-Usage: bash firewalla-setup.sh <ts-hostname> [--rita <host>] [--logdir <dir>]
+Usage: bash firewalla-setup.sh <ts-hostname> [--rita <host>] [--sensor <name>] [--logdir <dir>]
 
   <ts-hostname>   Tailscale/MSP device name, e.g. clientname-firewalla
   --rita <host>   RITA FQDN (ends in .ts.net) or 100.x IP. Enables the Zeek transport stage.
+  --sensor <name> Only for a RITA box that takes logs from several Firewallas.
+                  Logs go to /opt/zeek/remotelogs/<name>/ on RITA instead of the
+                  shared default (Firewalla__1000), which every Firewalla uses.
+                  Use the Firewalla's own name, e.g. mht-grimes-gold.
   --logdir <dir>  Local Zeek log directory (default /log/blog/)
 EOF
   exit 1
@@ -60,6 +66,7 @@ add_cron_line() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --rita)    [ -n "$2" ] || usage; RITA="$2"; shift 2 ;;
+    --sensor)  [ -n "$2" ] || usage; SENSOR="$2"; shift 2 ;;
     --logdir)  [ -n "$2" ] || usage; LOGDIR="$2"; shift 2 ;;
     -h|--help) usage ;;
     -*)        die "Unknown option: $1" ;;
@@ -70,7 +77,11 @@ done
 [ -n "$NAME" ] || usage
 [ "$(id -u)" -ne 0 ] || die "Run as pi, not root or sudo."
 [[ "$NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "Hostname must be lowercase letters, digits and hyphens: $NAME"
-case "$NAME" in *-firewalla) ;; *) warn "Hostname does not end in -firewalla. It must match the MSP device name exactly." ;; esac
+if [ -n "$SENSOR" ]; then
+  [ -n "$RITA" ] || die "--sensor needs --rita."
+  [[ "$SENSOR" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "Sensor name must be lowercase letters, digits and hyphens: $SENSOR"
+fi
+case "$NAME" in *-firewalla|mht-*) ;; *) warn "Hostname does not end in -firewalla. It must match the MSP device name exactly." ;; esac
 
 # ---------------------------------------------------------------- docker
 info "Docker"
@@ -268,12 +279,26 @@ if [ -n "$RITA" ]; then
     warn "Removed old $OLD_TRANSPORT line(s) from user_crontab (backup: $USER_CRON.bak-transport)"
   fi
 
+  # With --sensor, this Firewalla gets its own folder on RITA. Any other transport
+  # line (old default folder, or a different sensor name) is replaced, so a re-run
+  # never leaves two transports pushing the same logs.
+  TRANSPORT_ARGS="--dest $DEST --localdir $LOGDIR"
+  [ -n "$SENSOR" ] && TRANSPORT_ARGS="$TRANSPORT_ARGS --remotedir /opt/zeek/remotelogs/$SENSOR/"
+  CRON_LINE="50 * * * * $TRANSPORT $TRANSPORT_ARGS"
+  if [ -f "$USER_CRON" ] && grep -F "$TRANSPORT" "$USER_CRON" | grep -qvxF -- "$CRON_LINE"; then
+    cp "$USER_CRON" "$USER_CRON.bak-sensor"
+    grep -vF "$TRANSPORT" "$USER_CRON.bak-sensor" > "$USER_CRON"
+    CRON_CHANGED=1
+    warn "Replaced an existing transport line in user_crontab (backup: $USER_CRON.bak-sensor)"
+  fi
+
   [ -d "$LOGDIR" ] || warn "Log directory $LOGDIR does not exist on this unit."
-  "$TRANSPORT" --dest "$DEST" --localdir "$LOGDIR"
+  # shellcheck disable=SC2086
+  "$TRANSPORT" $TRANSPORT_ARGS
   rc=$?
   if [ "$rc" -eq 0 ]; then ok "test transfer finished without error"; else warn "test transfer exited with code $rc"; fi
 
-  add_cron_line "50 * * * * $TRANSPORT --dest $DEST --localdir $LOGDIR" && CRON_CHANGED=1
+  add_cron_line "$CRON_LINE" && CRON_CHANGED=1
 fi
 
 # ---------------------------------------------------------------- apply crontab
@@ -289,6 +314,7 @@ crontab -l 2>/dev/null | grep -E 'systemctl start docker|reload_sshd|zeek_log_tr
 info "Summary"
 echo "Device name:   $NAME"
 echo "Tailscale IP:  $TS_IP"
+[ -n "$SENSOR" ] && echo "RITA sensor:   $SENSOR (logs land in /opt/zeek/remotelogs/$SENSOR/ on $RITA)"
 echo "Test from your workstation:  ssh pi@$TS_IP"
 if [ "$WARNINGS" -gt 0 ]; then
   echo "Finished with $WARNINGS warning(s). Read the WARN lines above."
